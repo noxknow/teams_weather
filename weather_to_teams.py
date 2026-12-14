@@ -288,7 +288,7 @@ def advice(snowy: bool, rain_prob: int, t_min: float, t_max: float) -> list[str]
         tips.append(_wrap("❄️", "눈 예보가 있어요. 출근길 미끄럼 조심하세요"))
     elif rain_prob >= 60:
         tips.append(_wrap("☂️", "우산 챙기세요"))
-    elif rain_prob >= 30:
+    elif rain_prob >= 50:
         tips.append(_wrap("🌂", "비 올 수 있으니 작은 우산 하나 챙기면 좋아요"))
     if t_min <= 0:
         tips.append(_wrap("🧣", "아침 기온이 영하예요. 따뜻하게 입으세요"))
