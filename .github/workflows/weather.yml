@@ -9,12 +9,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
       - name: 날씨 전송
         env:
           TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+          KMA_API_KEY: ${{ secrets.KMA_API_KEY }}
           WEATHER_LAT: "37.545040"
           WEATHER_LON: "127.055124"
           WEATHER_LOCATION: "성수"
