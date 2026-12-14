@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""매일 아침 날씨를 MS Teams 채널에 올리는 스크립트.
+"""매일 아침 날씨를 MS Teams 채널에 올리는 스크립트 (기상청 공식 API 버전).
 
-- 날씨: Open-Meteo (API 키 불필요)
+- 날씨: 공공데이터포털 기상청 단기예보 조회서비스 (초단기실황 + 단기예보)
 - 전송: Teams Workflows(Power Automate) 웹훅으로 Adaptive Card 전송
 - 의존성: 표준 라이브러리만 사용 (Python 3.9+)
 - 토요일·일요일(KST)에는 보내지 않는다.
 
 환경 변수
-  TEAMS_WEBHOOK_URL  (필수) Teams Workflows 웹훅 URL
+  KMA_API_KEY        (필수) 공공데이터포털 기상청 단기예보 인증키 (Encoding/Decoding 모두 지원)
+  TEAMS_WEBHOOK_URL  (필수) Teams Workflows 웹훅 URL (--dry-run 시 불필요)
   WEATHER_LAT        (선택) 위도, 기본 37.545040 (성수)
   WEATHER_LON        (선택) 경도, 기본 127.055124 (성수)
   WEATHER_LOCATION   (선택) 카드에 표시할 지역명, 기본 "성수"
@@ -16,12 +17,17 @@
   --dry-run  Teams로 보내지 않고 카드 JSON만 출력한다. (요일 상관없이 동작)
   --force    주말이어도 전송한다. (테스트용)
 """
+
 import json
+import math
 import os
+import re
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 KST = ZoneInfo("Asia/Seoul")
@@ -31,65 +37,261 @@ DEFAULT_LAT = "37.545040"
 DEFAULT_LON = "127.055124"
 DEFAULT_LOCATION = "성수"
 
-# WMO weather code -> (이모지, 설명)
-WMO = {
-    0: ("☀️", "맑음"),
-    1: ("🌤️", "대체로 맑음"),
-    2: ("⛅", "구름 조금"),
-    3: ("☁️", "흐림"),
-    45: ("🌫️", "안개"),
-    48: ("🌫️", "서리 안개"),
-    51: ("🌦️", "약한 이슬비"),
-    53: ("🌦️", "이슬비"),
-    55: ("🌦️", "강한 이슬비"),
-    56: ("🌧️", "어는 이슬비"),
-    57: ("🌧️", "강한 어는 이슬비"),
-    61: ("🌧️", "약한 비"),
-    63: ("🌧️", "비"),
-    65: ("🌧️", "강한 비"),
-    66: ("🌧️", "어는 비"),
-    67: ("🌧️", "강한 어는 비"),
-    71: ("🌨️", "약한 눈"),
-    73: ("🌨️", "눈"),
-    75: ("❄️", "강한 눈"),
-    77: ("🌨️", "싸락눈"),
-    80: ("🌦️", "약한 소나기"),
-    81: ("🌦️", "소나기"),
-    82: ("⛈️", "강한 소나기"),
-    85: ("🌨️", "약한 소낙눈"),
-    86: ("❄️", "강한 소낙눈"),
-    95: ("⛈️", "뇌우"),
-    96: ("⛈️", "우박 동반 뇌우"),
-    99: ("⛈️", "강한 우박 동반 뇌우"),
+KMA_BASE_URL = "https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0"
+HOURLY_HOURS = range(8, 21, 2)  # 08, 10, 12, 14, 16, 18, 20시
+
+# 기상청 강수형태(PTY) -> (이모지, 설명)
+PTY_MAP = {
+    1: ("🌧️", "비"),
+    2: ("🌨️", "비/눈"),
+    3: ("❄️", "눈"),
+    4: ("🌦️", "소나기"),
+    5: ("🌦️", "빗방울"),
+    6: ("🌨️", "빗방울/눈날림"),
+    7: ("🌨️", "눈날림"),
 }
 
+# 기상청 하늘상태(SKY) -> (이모지, 설명)
+SKY_MAP = {
+    1: ("☀️", "맑음"),
+    3: ("⛅", "구름 많음"),
+    4: ("☁️", "흐림"),
+}
 
-def fetch_weather(lat: float, lon: float) -> dict:
-    params = urllib.parse.urlencode(
+SNOW_PTY_CODES = {2, 3, 6, 7}
+
+
+def latlon_to_grid(lat: float, lon: float) -> tuple[int, int]:
+    """위도·경도를 기상청 단기예보 격자 좌표(nx, ny)로 변환한다 (LCC 투영)."""
+    RE = 6371.00877  # 지구 반경(km)
+    GRID = 5.0       # 격자 간격(km)
+    SLAT1 = 30.0     # 투영 위도1(degree)
+    SLAT2 = 60.0     # 투영 위도2(degree)
+    OLON = 126.0     # 기준점 경도(degree)
+    OLAT = 38.0      # 기준점 위도(degree)
+    XO = 43.0        # 기준점 X좌표(GRID)
+    YO = 136.0       # 기준점 Y좌표(GRID)
+
+    degrad = math.pi / 180.0
+    re_grid = RE / GRID
+    slat1 = SLAT1 * degrad
+    slat2 = SLAT2 * degrad
+    olon = OLON * degrad
+    olat = OLAT * degrad
+
+    sn = math.tan(math.pi * 0.25 + slat2 * 0.5) / math.tan(math.pi * 0.25 + slat1 * 0.5)
+    sn = math.log(math.cos(slat1) / math.cos(slat2)) / math.log(sn)
+    sf = math.tan(math.pi * 0.25 + slat1 * 0.5)
+    sf = (sf ** sn) * math.cos(slat1) / sn
+    ro = math.tan(math.pi * 0.25 + olat * 0.5)
+    ro = re_grid * sf / (ro ** sn)
+
+    ra = math.tan(math.pi * 0.25 + lat * degrad * 0.5)
+    ra = re_grid * sf / (ra ** sn)
+    theta = lon * degrad - olon
+    if theta > math.pi:
+        theta -= 2.0 * math.pi
+    if theta < -math.pi:
+        theta += 2.0 * math.pi
+    theta *= sn
+
+    nx = int(math.floor(ra * math.sin(theta) + XO + 0.5))
+    ny = int(math.floor(ro - ra * math.cos(theta) + YO + 0.5))
+    return nx, ny
+
+
+def calc_apparent_temp(temp_c: float, humidity: float, wind_ms: float, month: int) -> float:
+    """기상청 공식 체감온도 계산 (5~9월 하절기 / 10~4월 동절기)."""
+    if 5 <= month <= 9:
+        # 하절기: Stull 습구온도(Tw) 기반 체감온도
+        rh = max(0.0, min(100.0, humidity))
+        tw = (
+            temp_c * math.atan(0.151977 * math.sqrt(rh + 8.313659))
+            + math.atan(temp_c + rh)
+            - math.atan(rh - 1.67633)
+            + 0.00391838 * (rh ** 1.5) * math.atan(0.023101 * rh)
+            - 4.686035
+        )
+        return -0.2442 + 0.55399 * tw + 0.45535 * temp_c - 0.0022 * (tw ** 2) + 0.00278 * tw * temp_c + 3.0
+
+    # 동절기: 기온 10°C 이하 & 풍속 1.3 m/s(4.8 km/h) 이상일 때 적용
+    wind_kmh = wind_ms * 3.6
+    if temp_c <= 10.0 and wind_kmh >= 4.8:
+        v16 = wind_kmh ** 0.16
+        return 13.12 + 0.6215 * temp_c - 11.37 * v16 + 0.3965 * v16 * temp_c
+    return temp_c
+
+
+def weather_icon_desc(sky: int, pty: int) -> tuple[str, str]:
+    """SKY(하늘상태)와 PTY(강수형태)를 조합해 (이모지, 설명)을 반환한다."""
+    if pty in PTY_MAP:
+        return PTY_MAP[pty]
+    return SKY_MAP.get(sky, ("🌡️", "정보 없음"))
+
+
+def parse_pcp(raw: str) -> float:
+    """기상청 1시간 강수량 문자열('강수없음', '1mm 미만', '3.0mm', '30.0~50.0mm' 등)을 float(mm)로 변환."""
+    if not raw or "없음" in raw:
+        return 0.0
+    if "미만" in raw:
+        return 0.5
+    nums = re.findall(r"\d+(?:\.\d+)?", raw)
+    if not nums:
+        return 0.0
+    if "~" in raw and len(nums) >= 2:
+        return (float(nums[0]) + float(nums[1])) / 2.0
+    return float(nums[0])
+
+
+def _kma_get(endpoint: str, api_key: str, params: dict, retries: int = 3) -> list[dict]:
+    """기상청 API 호출 (공공데이터포털 일시 지연 대비 재시도 포함)."""
+    # Encoding/Decoding 키 어느 쪽을 넣어도 정확히 1회만 URL 인코딩되도록 정규화
+    encoded_key = urllib.parse.quote(urllib.parse.unquote(api_key.strip()), safe="")
+    query = urllib.parse.urlencode(params)
+    url = f"{KMA_BASE_URL}/{endpoint}?serviceKey={encoded_key}&{query}"
+
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=15) as resp:
+                data = json.load(resp)
+            header = data.get("response", {}).get("header", {})
+            code = header.get("resultCode")
+            if code != "00":
+                raise RuntimeError(f"기상청 API 오류({endpoint}): [{code}] {header.get('resultMsg')}")
+            items = data.get("response", {}).get("body", {}).get("items", {}).get("item", [])
+            return items if isinstance(items, list) else [items]
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+            last_err = e
+            if attempt < retries:
+                time.sleep(attempt * 2)
+    raise RuntimeError(f"기상청 API 호출 실패({endpoint}): {last_err}")
+
+
+def fetch_weather(lat: float, lon: float, now: datetime, api_key: str) -> dict:
+    """초단기실황(현재) + 단기예보(오늘 일간·시간대별)를 조합해 반환한다."""
+    nx, ny = latlon_to_grid(lat, lon)
+    today_str = now.strftime("%Y%m%d")
+
+    # 1) 초단기실황 기준 시각: 매시 정각 발표, 10분 이후 안정 제공 -> 15분 전이면 1시간 전 사용
+    ncst_dt = now - timedelta(hours=1) if now.minute < 15 else now
+    ncst_items = _kma_get(
+        "getUltraSrtNcst",
+        api_key,
         {
-            "latitude": lat,
-            "longitude": lon,
-            "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
-            "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum",
-            "hourly": "weather_code,precipitation_probability,precipitation",
-            "timezone": "Asia/Seoul",
-            "wind_speed_unit": "ms",
-            "forecast_days": 1,
-        }
+            "pageNo": 1,
+            "numOfRows": 20,
+            "dataType": "JSON",
+            "base_date": ncst_dt.strftime("%Y%m%d"),
+            "base_time": ncst_dt.strftime("%H00"),
+            "nx": nx,
+            "ny": ny,
+        },
     )
-    url = f"https://api.open-meteo.com/v1/forecast?{params}"
-    with urllib.request.urlopen(url, timeout=15) as resp:
-        return json.load(resp)
+    ncst = {item["category"]: item["obsrValue"] for item in ncst_items}
+
+    # 2) 단기예보 기준 시각: 오늘 TMN(06시)·TMX(15시)·08~20시 전체를 빠짐없이 받기 위해
+    #    02:15 이후에는 당일 0200 발표, 그 전에는 전일 2300 발표를 사용
+    if now.hour > 2 or (now.hour == 2 and now.minute >= 15):
+        fcst_base_date = today_str
+        fcst_base_time = "0200"
+    else:
+        fcst_base_date = (now - timedelta(days=1)).strftime("%Y%m%d")
+        fcst_base_time = "2300"
+
+    fcst_items = _kma_get(
+        "getVilageFcst",
+        api_key,
+        {
+            "pageNo": 1,
+            "numOfRows": 500,
+            "dataType": "JSON",
+            "base_date": fcst_base_date,
+            "base_time": fcst_base_time,
+            "nx": nx,
+            "ny": ny,
+        },
+    )
+
+    # 오늘 날짜 데이터만 시간대별(int hour)로 정리
+    hourly: dict[int, dict[str, str]] = {}
+    t_min_val = None
+    t_max_val = None
+    for item in fcst_items:
+        if item.get("fcstDate") != today_str:
+            continue
+        cat = item["category"]
+        val = item["fcstValue"]
+        if cat == "TMN":
+            t_min_val = float(val)
+        elif cat == "TMX":
+            t_max_val = float(val)
+        hour = int(item["fcstTime"][:2])
+        hourly.setdefault(hour, {})[cat] = val
+
+    # TMN/TMX가 누락된 경우 시간대별 기온(TMP)에서 계산
+    temps = [float(v["TMP"]) for v in hourly.values() if "TMP" in v]
+    cur_temp = float(ncst["T1H"])
+    cur_hum = float(ncst["REH"])
+    cur_wind = float(ncst["WSD"])
+    cur_pty = int(float(ncst.get("PTY", 0)))
+
+    # 초단기실황에는 SKY가 없으므로 현재 시각(또는 가장 가까운 시각) 단기예보의 SKY 사용
+    cur_slot = hourly.get(now.hour) or (hourly[min(hourly, key=lambda h: abs(h - now.hour))] if hourly else {})
+    cur_sky = int(cur_slot.get("SKY", 1))
+
+    t_min = t_min_val if t_min_val is not None else min(temps or [cur_temp])
+    t_max = t_max_val if t_max_val is not None else max(temps or [cur_temp])
+
+    # 오늘 주간(08~20시) 기준 대표 날씨·강수확률·예상 강수량 집계
+    day_hours = [h for h in sorted(hourly) if 8 <= h <= 20] or sorted(hourly)
+    day_ptys = [int(hourly[h].get("PTY", 0)) for h in day_hours]
+    day_skys = [int(hourly[h].get("SKY", 1)) for h in day_hours]
+
+    # 대표 날씨 우선순위: 눈(2,3,6,7) > 비/소나기(1,4,5) > 흐림/구름/맑음
+    snow_ptys = [p for p in day_ptys if p in SNOW_PTY_CODES]
+    rain_ptys = [p for p in day_ptys if p > 0 and p not in SNOW_PTY_CODES]
+    if snow_ptys:
+        daily_pty = snow_ptys[0]
+    elif rain_ptys:
+        daily_pty = rain_ptys[0]
+    else:
+        daily_pty = 0
+    daily_sky = max(day_skys) if day_skys else cur_sky
+
+    rain_prob_max = max((int(hourly[h].get("POP", 0)) for h in day_hours), default=0)
+    rain_sum = sum(parse_pcp(hourly[h].get("PCP", "")) for h in day_hours)
+
+    return {
+        "grid": (nx, ny),
+        "current": {
+            "temp": cur_temp,
+            "apparent": calc_apparent_temp(cur_temp, cur_hum, cur_wind, now.month),
+            "humidity": int(round(cur_hum)),
+            "wind_ms": cur_wind,
+            "sky": cur_sky,
+            "pty": cur_pty,
+        },
+        "daily": {
+            "sky": daily_sky,
+            "pty": daily_pty,
+            "snowy": daily_pty in SNOW_PTY_CODES,
+            "t_min": t_min,
+            "t_max": t_max,
+            "rain_prob_max": rain_prob_max,
+            "rain_sum": rain_sum,
+        },
+        "hourly": hourly,
+    }
 
 
 def _wrap(emoji: str, text: str) -> str:
     return f"{emoji} {text} {emoji}"
 
 
-def advice(daily_code: int, rain_prob: int, t_min: float, t_max: float) -> list:
+def advice(snowy: bool, rain_prob: int, t_min: float, t_max: float) -> list[str]:
     """오늘 챙길 것. 한 줄에 하나씩, 양옆에 이모지를 붙인다."""
     tips = []
-    snowy = daily_code in (71, 73, 75, 77, 85, 86)
     if snowy:
         tips.append(_wrap("❄️", "눈 예보가 있어요. 출근길 미끄럼 조심하세요"))
     elif rain_prob >= 60:
@@ -105,22 +307,18 @@ def advice(daily_code: int, rain_prob: int, t_min: float, t_max: float) -> list:
     return tips or [_wrap("😊", "특별히 챙길 건 없어요")]
 
 
-HOURLY_HOURS = range(8, 21, 2)  # 08, 10, 12, 14, 16, 18, 20시
-
-
-def hourly_block(hourly: dict) -> dict:
+def hourly_block(hourly: dict[int, dict[str, str]]) -> dict:
     """08~20시 2시간 간격 강수확률·강수량을 가로 표로 만든다."""
-    by_hour = {
-        int(t[11:13]): i for i, t in enumerate(hourly["time"])
-    }
     columns = []
     for h in HOURLY_HOURS:
-        i = by_hour.get(h)
-        if i is None:
+        slot = hourly.get(h)
+        if not slot:
             continue
-        emoji, _ = WMO.get(hourly["weather_code"][i], ("🌡️", ""))
-        prob = hourly["precipitation_probability"][i] or 0
-        mm = hourly["precipitation"][i] or 0
+        sky = int(slot.get("SKY", 1))
+        pty = int(slot.get("PTY", 0))
+        emoji, _ = weather_icon_desc(sky, pty)
+        prob = int(slot.get("POP", 0))
+        mm = parse_pcp(slot.get("PCP", ""))
         columns.append(
             {
                 "type": "Column",
@@ -154,21 +352,17 @@ def hourly_block(hourly: dict) -> dict:
 
 def build_card(weather: dict, location: str, now: datetime) -> dict:
     cur, day = weather["current"], weather["daily"]
-    daily_code = day["weather_code"][0]
-    t_max = day["temperature_2m_max"][0]
-    t_min = day["temperature_2m_min"][0]
-    rain_prob = day["precipitation_probability_max"][0] or 0
-    rain_sum = day["precipitation_sum"][0] or 0
-
-    cur_emoji, cur_desc = WMO.get(cur["weather_code"], ("🌡️", "정보 없음"))
-    day_emoji, day_desc = WMO.get(daily_code, ("🌡️", "정보 없음"))
+    cur_emoji, cur_desc = weather_icon_desc(cur["sky"], cur["pty"])
+    day_emoji, day_desc = weather_icon_desc(day["sky"], day["pty"])
     date_str = f"{now.month}월 {now.day}일 ({WEEKDAYS[now.weekday()]})"
 
+    rain_prob = day["rain_prob_max"]
+    rain_sum = day["rain_sum"]
     rain_text = f"{rain_prob}%" + (f" (예상 {rain_sum:.1f}mm)" if rain_sum > 0 else "")
 
     tip_blocks = [
         {"type": "TextBlock", "text": tip, "wrap": True, "spacing": "Small", "weight": "Bolder"}
-        for tip in advice(daily_code, rain_prob, t_min, t_max)
+        for tip in advice(day["snowy"], rain_prob, day["t_min"], day["t_max"])
     ]
     tip_blocks[0]["separator"] = True
     tip_blocks[0]["spacing"] = "Medium"
@@ -188,8 +382,8 @@ def build_card(weather: dict, location: str, now: datetime) -> dict:
             },
             {
                 "type": "TextBlock",
-                "text": f"지금 {cur['temperature_2m']:.0f}°C · {cur_emoji} {cur_desc} "
-                f"(체감 {cur['apparent_temperature']:.0f}°C)",
+                "text": f"지금 {cur['temp']:.0f}°C · {cur_emoji} {cur_desc} "
+                f"(체감 {cur['apparent']:.0f}°C)",
                 "size": "Medium",
                 "spacing": "Small",
                 "wrap": True,
@@ -198,17 +392,16 @@ def build_card(weather: dict, location: str, now: datetime) -> dict:
                 "type": "FactSet",
                 "facts": [
                     {"title": "🗓️ 오늘 날씨", "value": f"{day_emoji} {day_desc}"},
-                    {"title": "🌡️ 최저 / 최고", "value": f"{t_min:.0f}°C / {t_max:.0f}°C"},
+                    {"title": "🌡️ 최저 / 최고", "value": f"{day['t_min']:.0f}°C / {day['t_max']:.0f}°C"},
                     {"title": "☔ 강수확률", "value": rain_text},
-                    {"title": "💧 습도", "value": f"{cur['relative_humidity_2m']}%"},
-                    {"title": "🍃 바람", "value": f"{cur['wind_speed_10m']:.1f} m/s"},
+                    {"title": "💧 습도", "value": f"{cur['humidity']}%"},
+                    {"title": "🍃 바람", "value": f"{cur['wind_ms']:.1f} m/s"},
                 ],
             },
             hourly_block(weather["hourly"]),
             *tip_blocks,
         ],
     }
-    # Teams Workflows 웹훅이 받는 형식
     return {
         "type": "message",
         "attachments": [
@@ -243,11 +436,16 @@ def main() -> int:
         print(f"{WEEKDAYS[now.weekday()]}요일이라 전송하지 않습니다.")
         return 0
 
+    api_key = os.environ.get("KMA_API_KEY")
+    if not api_key:
+        print("KMA_API_KEY 환경 변수가 없습니다.", file=sys.stderr)
+        return 1
+
     lat = float(os.environ.get("WEATHER_LAT", DEFAULT_LAT))
     lon = float(os.environ.get("WEATHER_LON", DEFAULT_LON))
     location = os.environ.get("WEATHER_LOCATION", DEFAULT_LOCATION)
 
-    payload = build_card(fetch_weather(lat, lon), location, now)
+    payload = build_card(fetch_weather(lat, lon, now, api_key), location, now)
 
     if dry_run:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
