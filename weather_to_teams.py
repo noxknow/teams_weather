@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""매일 아침 날씨를 MS Teams 채널에 올리는 스크립트 (기상청 공식 API 버전).
+"""매일 아침 날씨를 MS Teams 채널에 올리는 스크립트 (기상청 API허브 버전).
 
-- 날씨: 공공데이터포털 기상청 단기예보 조회서비스 (초단기실황 + 단기예보)
+- 날씨: 기상청 API허브(apihub.kma.go.kr) 단기예보 조회서비스 (초단기실황 + 단기예보)
 - 전송: Teams Workflows(Power Automate) 웹훅으로 Adaptive Card 전송
 - 의존성: 표준 라이브러리만 사용 (Python 3.9+)
 - 토요일·일요일(KST)에는 보내지 않는다.
 
 환경 변수
-  KMA_API_KEY        (필수) 공공데이터포털 기상청 단기예보 인증키 (Encoding/Decoding 모두 지원)
+  KMA_API_KEY        (필수) 기상청 API허브 인증키 (authKey)
   TEAMS_WEBHOOK_URL  (필수) Teams Workflows 웹훅 URL (--dry-run 시 불필요)
   WEATHER_LAT        (선택) 위도, 기본 37.545040 (성수)
   WEATHER_LON        (선택) 경도, 기본 127.055124 (성수)
@@ -37,7 +37,8 @@ DEFAULT_LAT = "37.545040"
 DEFAULT_LON = "127.055124"
 DEFAULT_LOCATION = "성수"
 
-KMA_BASE_URL = "https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0"
+# 기상청 API허브 운영 서버 (해외 IP 차단 없음)
+KMA_BASE_URL = "https://apihub.kma.go.kr/api/typ02/openApi/VilageFcstInfoService_2.0"
 HOURLY_HOURS = range(8, 21, 2)  # 08, 10, 12, 14, 16, 18, 20시
 
 # 기상청 강수형태(PTY) -> (이모지, 설명)
@@ -103,7 +104,6 @@ def latlon_to_grid(lat: float, lon: float) -> tuple[int, int]:
 def calc_apparent_temp(temp_c: float, humidity: float, wind_ms: float, month: int) -> float:
     """기상청 공식 체감온도 계산 (5~9월 하절기 / 10~4월 동절기)."""
     if 5 <= month <= 9:
-        # 하절기: Stull 습구온도(Tw) 기반 체감온도
         rh = max(0.0, min(100.0, humidity))
         tw = (
             temp_c * math.atan(0.151977 * math.sqrt(rh + 8.313659))
@@ -114,7 +114,6 @@ def calc_apparent_temp(temp_c: float, humidity: float, wind_ms: float, month: in
         )
         return -0.2442 + 0.55399 * tw + 0.45535 * temp_c - 0.0022 * (tw ** 2) + 0.00278 * tw * temp_c + 3.0
 
-    # 동절기: 기온 10°C 이하 & 풍속 1.3 m/s(4.8 km/h) 이상일 때 적용
     wind_kmh = wind_ms * 3.6
     if temp_c <= 10.0 and wind_kmh >= 4.8:
         v16 = wind_kmh ** 0.16
@@ -144,16 +143,15 @@ def parse_pcp(raw: str) -> float:
 
 
 def _kma_get(endpoint: str, api_key: str, params: dict, retries: int = 3) -> list[dict]:
-    """기상청 API 호출 (공공데이터포털 일시 지연 대비 재시도 포함)."""
-    # Encoding/Decoding 키 어느 쪽을 넣어도 정확히 1회만 URL 인코딩되도록 정규화
-    encoded_key = urllib.parse.quote(urllib.parse.unquote(api_key.strip()), safe="")
-    query = urllib.parse.urlencode(params)
-    url = f"{KMA_BASE_URL}/{endpoint}?serviceKey={encoded_key}&{query}"
+    """기상청 API허브 호출 (일시 지연 대비 재시도 포함)."""
+    query_params = {"authKey": api_key.strip(), **params}
+    url = f"{KMA_BASE_URL}/{endpoint}?{urllib.parse.urlencode(query_params)}"
+    req = urllib.request.Request(url, headers={"User-Agent": "weather-to-teams/1.0"})
 
     last_err = None
     for attempt in range(1, retries + 1):
         try:
-            with urllib.request.urlopen(url, timeout=15) as resp:
+            with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.load(resp)
             header = data.get("response", {}).get("header", {})
             code = header.get("resultCode")
@@ -173,7 +171,7 @@ def fetch_weather(lat: float, lon: float, now: datetime, api_key: str) -> dict:
     nx, ny = latlon_to_grid(lat, lon)
     today_str = now.strftime("%Y%m%d")
 
-    # 1) 초단기실황 기준 시각: 매시 정각 발표, 10분 이후 안정 제공 -> 15분 전이면 1시간 전 사용
+    # 1) 초단기실황: 매시 정각 발표, 10분 이후 안정 제공 -> 15분 전이면 1시간 전 사용
     ncst_dt = now - timedelta(hours=1) if now.minute < 15 else now
     ncst_items = _kma_get(
         "getUltraSrtNcst",
@@ -190,8 +188,7 @@ def fetch_weather(lat: float, lon: float, now: datetime, api_key: str) -> dict:
     )
     ncst = {item["category"]: item["obsrValue"] for item in ncst_items}
 
-    # 2) 단기예보 기준 시각: 오늘 TMN(06시)·TMX(15시)·08~20시 전체를 빠짐없이 받기 위해
-    #    02:15 이후에는 당일 0200 발표, 그 전에는 전일 2300 발표를 사용
+    # 2) 단기예보: 당일 0200 발표분(02:15 전에는 전일 2300) 사용 -> TMN/TMX 및 08~20시 전체 포함
     if now.hour > 2 or (now.hour == 2 and now.minute >= 15):
         fcst_base_date = today_str
         fcst_base_time = "0200"
@@ -213,7 +210,6 @@ def fetch_weather(lat: float, lon: float, now: datetime, api_key: str) -> dict:
         },
     )
 
-    # 오늘 날짜 데이터만 시간대별(int hour)로 정리
     hourly: dict[int, dict[str, str]] = {}
     t_min_val = None
     t_max_val = None
@@ -229,26 +225,22 @@ def fetch_weather(lat: float, lon: float, now: datetime, api_key: str) -> dict:
         hour = int(item["fcstTime"][:2])
         hourly.setdefault(hour, {})[cat] = val
 
-    # TMN/TMX가 누락된 경우 시간대별 기온(TMP)에서 계산
     temps = [float(v["TMP"]) for v in hourly.values() if "TMP" in v]
     cur_temp = float(ncst["T1H"])
     cur_hum = float(ncst["REH"])
     cur_wind = float(ncst["WSD"])
     cur_pty = int(float(ncst.get("PTY", 0)))
 
-    # 초단기실황에는 SKY가 없으므로 현재 시각(또는 가장 가까운 시각) 단기예보의 SKY 사용
     cur_slot = hourly.get(now.hour) or (hourly[min(hourly, key=lambda h: abs(h - now.hour))] if hourly else {})
     cur_sky = int(cur_slot.get("SKY", 1))
 
     t_min = t_min_val if t_min_val is not None else min(temps or [cur_temp])
     t_max = t_max_val if t_max_val is not None else max(temps or [cur_temp])
 
-    # 오늘 주간(08~20시) 기준 대표 날씨·강수확률·예상 강수량 집계
     day_hours = [h for h in sorted(hourly) if 8 <= h <= 20] or sorted(hourly)
     day_ptys = [int(hourly[h].get("PTY", 0)) for h in day_hours]
     day_skys = [int(hourly[h].get("SKY", 1)) for h in day_hours]
 
-    # 대표 날씨 우선순위: 눈(2,3,6,7) > 비/소나기(1,4,5) > 흐림/구름/맑음
     snow_ptys = [p for p in day_ptys if p in SNOW_PTY_CODES]
     rain_ptys = [p for p in day_ptys if p > 0 and p not in SNOW_PTY_CODES]
     if snow_ptys:
