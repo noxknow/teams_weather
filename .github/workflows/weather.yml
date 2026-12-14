@@ -2,6 +2,9 @@
 name: Teams 아침 날씨 알림
 
 on:
+  schedule:
+    # 평일(월~금) 오전 7시 17분 KST (UTC 일~목 22:17)
+    - cron: "17 22 * * 0-4"
   workflow_dispatch:
 
 jobs:
