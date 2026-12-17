@@ -252,7 +252,15 @@ def fetch_weather(lat: float, lon: float, now: datetime, api_key: str) -> dict:
     daily_sky = max(day_skys) if day_skys else cur_sky
 
     rain_prob_max = max((int(hourly[h].get("POP", 0)) for h in day_hours), default=0)
+    max_prob_hour = (
+        max(day_hours, key=lambda h: int(hourly[h].get("POP", 0)))
+        if day_hours and rain_prob_max > 0
+        else None
+    )
+    rain_hours = [h for h in day_hours if int(hourly[h].get("POP", 0)) >= 50]
+    wet_hours = [h for h in day_hours if int(hourly[h].get("PTY", 0)) > 0]
     rain_sum = sum(parse_pcp(hourly[h].get("PCP", "")) for h in day_hours)
+    brief_rain = bool(rain_ptys) and len(wet_hours) <= 2 and rain_sum < 2.0
 
     return {
         "grid": (nx, ny),
@@ -268,9 +276,12 @@ def fetch_weather(lat: float, lon: float, now: datetime, api_key: str) -> dict:
             "sky": daily_sky,
             "pty": daily_pty,
             "snowy": daily_pty in SNOW_PTY_CODES,
+            "brief_rain": brief_rain,
             "t_min": t_min,
             "t_max": t_max,
             "rain_prob_max": rain_prob_max,
+            "max_prob_hour": max_prob_hour,
+            "rain_hours": rain_hours,
             "rain_sum": rain_sum,
         },
         "hourly": hourly,
@@ -280,16 +291,48 @@ def fetch_weather(lat: float, lon: float, now: datetime, api_key: str) -> dict:
 def _wrap(emoji: str, text: str) -> str:
     return f"{emoji} {text} {emoji}"
 
+def _format_rain_hours(hours: list[int]) -> str:
+    """강수 예상 시간 목록을 읽기 쉽게 묶는다 (예: [8] -> '8시쯤', [8, 9, 10] -> '8~10시쯤')."""
+    if not hours:
+        return ""
+    if len(hours) >= 6:
+        return "하루 중 여러 시간대에"
 
-def advice(snowy: bool, rain_prob: int, t_min: float, t_max: float) -> list[str]:
-    """오늘 챙길 것. 한 줄에 하나씩, 양옆에 이모지를 붙인다."""
+    ranges: list[tuple[int, int]] = []
+    start = prev = hours[0]
+    for h in hours[1:]:
+        if h == prev + 1:
+            prev = h
+        else:
+            ranges.append((start, prev))
+            start = prev = h
+    ranges.append((start, prev))
+
+    parts = [f"{s}시" if s == e else f"{s}~{e}시" for s, e in ranges]
+    return "·".join(parts) + "쯤"
+
+def advice(
+    snowy: bool,
+    rain_prob: int,
+    rain_sum: float,
+    rain_hours: list[int],
+    t_min: float,
+    t_max: float,
+) -> list[str]:
+    """오늘 챙길 것. 강수확률·강수량·시간대를 함께 고려한다."""
     tips = []
+    when = _format_rain_hours(rain_hours)
+    prefix = f"{when} " if when else ""
+
     if snowy:
-        tips.append(_wrap("❄️", "눈 예보가 있어요. 출근길 미끄럼 조심하세요"))
-    elif rain_prob >= 60:
-        tips.append(_wrap("☂️", "우산 챙기세요"))
+        tips.append(_wrap("❄️", f"{prefix}눈 예보가 있어요. 출근길 미끄럼 조심하세요"))
+    elif rain_prob >= 60 and (rain_sum >= 2.0 or len(rain_hours) >= 3):
+        tips.append(_wrap("☂️", f"{prefix}비 예보가 있어요. 우산 챙기세요"))
+    elif rain_prob >= 50 and rain_sum < 2.0:
+        tips.append(_wrap("🌂", f"{prefix}약한 비가 잠깐 지나갈 수 있어요 (접이식 우산 정도면 충분해요)"))
     elif rain_prob >= 50:
-        tips.append(_wrap("🌂", "비 올 수 있으니 작은 우산 하나 챙기면 좋아요"))
+        tips.append(_wrap("🌂", f"{prefix}비 올 수 있으니 작은 우산 하나 챙기면 좋아요"))
+
     if t_min <= 0:
         tips.append(_wrap("🧣", "아침 기온이 영하예요. 따뜻하게 입으세요"))
     elif t_max >= 30:
@@ -345,16 +388,34 @@ def hourly_block(hourly: dict[int, dict[str, str]]) -> dict:
 def build_card(weather: dict, location: str, now: datetime) -> dict:
     cur, day = weather["current"], weather["daily"]
     cur_emoji, cur_desc = weather_icon_desc(cur["sky"], cur["pty"])
-    day_emoji, day_desc = weather_icon_desc(day["sky"], day["pty"])
+    if day["brief_rain"]:
+        day_emoji, day_desc = "🌦️", "한때 약한 비"
+    else:
+        day_emoji, day_desc = weather_icon_desc(day["sky"], day["pty"])
     date_str = f"{now.month}월 {now.day}일 ({WEEKDAYS[now.weekday()]})"
 
     rain_prob = day["rain_prob_max"]
     rain_sum = day["rain_sum"]
-    rain_text = f"{rain_prob}%" + (f" (예상 {rain_sum:.1f}mm)" if rain_sum > 0 else "")
+    if rain_prob == 0:
+        rain_text = "0%"
+    else:
+        details = []
+        if day["max_prob_hour"] is not None:
+            details.append(f"{day['max_prob_hour']}시")
+        if rain_sum > 0:
+            details.append(f"예상 {rain_sum:.1f}mm")
+        rain_text = f"최대 {rain_prob}%" + (f" ({' · '.join(details)})" if details else "")
 
     tip_blocks = [
         {"type": "TextBlock", "text": tip, "wrap": True, "spacing": "Small", "weight": "Bolder"}
-        for tip in advice(day["snowy"], rain_prob, day["t_min"], day["t_max"])
+        for tip in advice(
+            day["snowy"],
+            rain_prob,
+            rain_sum,
+            day["rain_hours"],
+            day["t_min"],
+            day["t_max"],
+        )
     ]
     tip_blocks[0]["separator"] = True
     tip_blocks[0]["spacing"] = "Medium"
